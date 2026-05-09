@@ -1,0 +1,11 @@
+numpy
+opencv-python
+Pillow
+rasterio
+pyproj
+plyfile
+scipy
+matplotlib
+shapely
+geopandas
+simplekml
