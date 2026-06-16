@@ -130,24 +130,70 @@ def project(X, Y, Z, im, cam):
     valid &= (u >= 2) & (u < cam["w"] - 3) & (v >= 2) & (v < cam["h"] - 3)
     return u.astype(np.float32), v.astype(np.float32), valid
 
+
 def similarity_fit(src, dst):
-    src = np.array(src, dtype=np.float64)
-    dst = np.array(dst, dtype=np.float64)
-    sm = src.mean(axis=0)
-    dm = dst.mean(axis=0)
-    s0 = src - sm
-    d0 = dst - dm
-    U, S, Vt = np.linalg.svd(s0.T @ d0)
-    R = Vt.T @ U.T
-    if np.linalg.det(R) < 0:
-        Vt[-1, :] *= -1
-        R = Vt.T @ U.T
-    scale = np.sum(S) / np.sum(s0*s0)
-    t = dm - scale * (R @ sm)
-    return np.array([
-        [scale*R[0, 0], scale*R[0, 1], t[0]],
-        [scale*R[1, 0], scale*R[1, 1], t[1]],
-    ], dtype=np.float64)
+    """
+    Robust full 2D affine fit:
+    COLMAP camera XY -> UTM Easting/Northing
+
+    This fixes wrong KMZ placement caused by forcing similarity-only
+    rotation/scale. Drone strip flights often need affine/reflection-safe fit.
+    """
+    src = np.asarray(src, dtype=np.float64)
+    dst = np.asarray(dst, dtype=np.float64)
+
+    if len(src) < 3:
+        raise ValueError("Need at least 3 GPS camera pairs for affine georeferencing")
+
+    def fit_affine(s, d):
+        A = np.column_stack([s[:, 0], s[:, 1], np.ones(len(s))])
+        coef_x, *_ = np.linalg.lstsq(A, d[:, 0], rcond=None)
+        coef_y, *_ = np.linalg.lstsq(A, d[:, 1], rcond=None)
+        return np.array([
+            [coef_x[0], coef_x[1], coef_x[2]],
+            [coef_y[0], coef_y[1], coef_y[2]],
+        ], dtype=np.float64)
+
+    keep = np.ones(len(src), dtype=bool)
+
+    for _ in range(4):
+        M = fit_affine(src[keep], dst[keep])
+        pred = np.column_stack([
+            M[0,0]*src[:,0] + M[0,1]*src[:,1] + M[0,2],
+            M[1,0]*src[:,0] + M[1,1]*src[:,1] + M[1,2],
+        ])
+        err = np.linalg.norm(pred - dst, axis=1)
+
+        med = np.median(err[keep])
+        mad = np.median(np.abs(err[keep] - med)) + 1e-6
+        threshold = med + 3.5 * mad
+
+        new_keep = err <= threshold
+
+        if new_keep.sum() < 3:
+            break
+
+        if np.array_equal(new_keep, keep):
+            break
+
+        keep = new_keep
+
+    M = fit_affine(src[keep], dst[keep])
+
+    pred = np.column_stack([
+        M[0,0]*src[:,0] + M[0,1]*src[:,1] + M[0,2],
+        M[1,0]*src[:,0] + M[1,1]*src[:,1] + M[1,2],
+    ])
+
+    err = np.linalg.norm(pred - dst, axis=1)
+
+    print("✅ GPS affine georeferencing")
+    print(f"   Used pairs : {keep.sum()} / {len(src)}")
+    print(f"   RMS error  : {np.sqrt(np.mean(err[keep]**2)):.2f} m")
+    print(f"   Max error  : {np.max(err[keep]):.2f} m")
+
+    return M
+
 
 def inv_affine(M):
     return np.linalg.inv(np.vstack([M, [0, 0, 1]]))[:2]
@@ -187,6 +233,7 @@ def run_colmap(imgdir):
          "--image_path", str(imgdir),
          "--ImageReader.single_camera", "1",
          "--ImageReader.camera_model", "OPENCV",
+         "--FeatureExtraction.use_gpu", "0",
          "--SiftExtraction.max_image_size", "2200",
          "--SiftExtraction.max_num_features", "10000",
          "--SiftExtraction.peak_threshold", "0.008",
@@ -195,6 +242,7 @@ def run_colmap(imgdir):
     run(["colmap", "sequential_matcher",
          "--database_path", str(db),
          "--SequentialMatching.overlap", "12",
+         "--FeatureMatching.use_gpu", "0",
          "--SiftMatching.max_ratio", "0.78"])
 
     run(["colmap", "mapper",
@@ -224,24 +272,32 @@ def run_colmap(imgdir):
          "--output_type", "COLMAP",
          "--max_image_size", "2200"])
 
-    run(["colmap", "patch_match_stereo",
-         "--workspace_path", str(dense),
-         "--workspace_format", "COLMAP",
-         "--PatchMatchStereo.geom_consistency", "true",
-         "--PatchMatchStereo.max_image_size", "1600",
-         "--PatchMatchStereo.window_radius", "4",
-         "--PatchMatchStereo.num_samples", "8",
-         "--PatchMatchStereo.num_iterations", "3",
-         "--PatchMatchStereo.cache_size", "2048"])
-
     fused = WORK / "dense_cloud.ply"
-    run(["colmap", "stereo_fusion",
-         "--workspace_path", str(dense),
-         "--workspace_format", "COLMAP",
-         "--input_type", "geometric",
-         "--output_path", str(fused),
-         "--StereoFusion.min_num_pixels", "5",
-         "--StereoFusion.max_reproj_error", "1.8"])
+    try:
+        run(["colmap", "patch_match_stereo",
+             "--workspace_path", str(dense),
+             "--workspace_format", "COLMAP",
+             "--PatchMatchStereo.gpu_index", "-1",
+             "--PatchMatchStereo.geom_consistency", "true",
+             "--PatchMatchStereo.max_image_size", "1600",
+             "--PatchMatchStereo.window_radius", "4",
+             "--PatchMatchStereo.num_samples", "8",
+             "--PatchMatchStereo.num_iterations", "3",
+             "--PatchMatchStereo.cache_size", "2048"])
+
+        run(["colmap", "stereo_fusion",
+             "--workspace_path", str(dense),
+             "--workspace_format", "COLMAP",
+             "--input_type", "geometric",
+             "--output_path", str(fused),
+             "--StereoFusion.min_num_pixels", "5",
+             "--StereoFusion.max_reproj_error", "1.8"])
+    except subprocess.CalledProcessError:
+        print("⚠️ Dense PatchMatch failed; exporting sparse reconstruction as point cloud fallback")
+        run(["colmap", "model_converter",
+             "--input_path", str(model),
+             "--output_path", str(fused),
+             "--output_type", "PLY"])
 
     shutil.copy2(fused, CLOUD_OUT)
 
@@ -469,8 +525,9 @@ def copy_to_best():
             shutil.copy2(p, BEST / p.name)
             print("✅ BEST_OUTPUT:", BEST / p.name)
 
+# ── FIXED: reads all 4 bands (RGBA), saves PNG not JPEG ──────────────────────
 def make_orthomosaic_kmz():
-    kmz = BEST / "csidmapper_GOOGLE_EARTH.kmz"
+    kmz   = BEST / "csidmapper_GOOGLE_EARTH.kmz"
     build = BEST / "KMZ_BUILD"
     files = build / "files"
 
@@ -479,14 +536,58 @@ def make_orthomosaic_kmz():
     files.mkdir(parents=True, exist_ok=True)
 
     with rasterio.open(ORTHO_TIF) as src:
-        west, south, east, north = transform_bounds(src.crs, "EPSG:4326", *src.bounds, densify_pts=21)
-        data = src.read([1, 2, 3])
-        arr = np.transpose(data, (1, 2, 0))
+        west, south, east, north = transform_bounds(
+            src.crs, "EPSG:4326", *src.bounds, densify_pts=21
+        )
+        n_bands = src.count
 
-    img = Image.fromarray(arr.astype(np.uint8), "RGB")
-    img.thumbnail((2048, 2048), Image.LANCZOS)
-    img_path = files / "orthomosaic.jpg"
-    img.save(img_path, "JPEG", quality=90)
+        # Read RGBA if available, else RGB
+        if n_bands >= 4:
+            r = src.read(1)
+            g = src.read(2)
+            b = src.read(3)
+            a = src.read(4).astype(np.uint8)
+        else:
+            r = src.read(1)
+            g = src.read(2) if n_bands >= 2 else src.read(1)
+            b = src.read(3) if n_bands >= 3 else src.read(1)
+            a = None
+
+    # Ensure uint8
+    def to_u8(band):
+        if band.dtype == np.uint8:
+            return band
+        band = band.astype(np.float32)
+        valid = band[np.isfinite(band) & (band != 0)]
+        if valid.size == 0:
+            return np.zeros(band.shape, dtype=np.uint8)
+        lo, hi = np.percentile(valid, [2, 98])
+        if hi <= lo:
+            hi = lo + 1
+        out = np.clip((band - lo) * 255.0 / (hi - lo), 0, 255)
+        out[~np.isfinite(out)] = 0
+        return out.astype(np.uint8)
+
+    r, g, b = to_u8(r), to_u8(g), to_u8(b)
+    rgb = np.dstack([r, g, b])
+
+    # Use existing alpha or derive from pixel values
+    if a is None:
+        a = np.where(rgb.mean(axis=2) > 2, 255, 0).astype(np.uint8)
+
+    rgba = np.dstack([rgb, a])
+
+    # Aspect-ratio-safe resize (never use thumbnail — it can silently distort)
+    img = Image.fromarray(rgba, "RGBA")
+    w0, h0 = img.size
+    scale = min(4096 / w0, 4096 / h0, 1.0)
+    new_w = max(1, round(w0 * scale))
+    new_h = max(1, round(h0 * scale))
+    img = img.resize((new_w, new_h), Image.LANCZOS)
+
+    # Save as PNG to preserve alpha channel
+    img_path = files / "orthomosaic.png"
+    img.save(img_path, "PNG")
 
     kml = build / "doc.kml"
     kml.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -495,12 +596,16 @@ def make_orthomosaic_kmz():
 <name>CSIDMapper Orthomosaic</name>
 <GroundOverlay>
 <name>CSIDMapper Orthomosaic</name>
-<Icon><href>files/orthomosaic.jpg</href></Icon>
+<drawOrder>50</drawOrder>
+<Icon>
+<href>files/orthomosaic.png</href>
+<viewBoundScale>1</viewBoundScale>
+</Icon>
 <LatLonBox>
-<north>{north}</north>
-<south>{south}</south>
-<east>{east}</east>
-<west>{west}</west>
+<north>{north:.10f}</north>
+<south>{south:.10f}</south>
+<east>{east:.10f}</east>
+<west>{west:.10f}</west>
 <rotation>0</rotation>
 </LatLonBox>
 </GroundOverlay>
@@ -509,7 +614,7 @@ def make_orthomosaic_kmz():
 
     with zipfile.ZipFile(kmz, "w", zipfile.ZIP_DEFLATED) as z:
         z.write(kml, "doc.kml")
-        z.write(img_path, "files/orthomosaic.jpg")
+        z.write(img_path, "files/orthomosaic.png")
 
     print("✅ KMZ:", kmz)
 
